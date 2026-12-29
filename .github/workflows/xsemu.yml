@@ -1,55 +1,13 @@
-# One-time import after preserving the original release workflow.
 name: Tequila XSEmu Windows validation
 
 on:
-  push:
-    branches: [main]
-    paths: ['.xsemu-source.patch.gz', '.github/workflows/xsemu.yml']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    if: github.repository == 'QuickdrawGuy/tequila-xsemu' && github.actor == 'QuickdrawGuy'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    outputs:
-      sha: ${{ steps.import.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Import the pinned upstream source and reviewed XSEmu adapter
-        id: import
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          python - <<'PYCODE'
-          import pathlib,gzip,hashlib
-          data=pathlib.Path('.xsemu-source.patch.gz').read_bytes()
-          assert hashlib.sha256(data).hexdigest() == '380825968d214c328ad4be366801f4720bc53b382f0be1186d7ada054704603f'
-          pathlib.Path('/tmp/tequila-xsemu.patch').write_bytes(gzip.decompress(data))
-          PYCODE
-          git fetch https://github.com/recompdev/tequila.git dc9231d5cbbde13a357e1c938f038ff3d7272c9a
-          if ! git merge --allow-unrelated-histories --no-commit --no-ff FETCH_HEAD; then
-            conflicts=$(git diff --name-only --diff-filter=U)
-            test "$conflicts" = 'README.md'
-          fi
-          git checkout dc9231d5cbbde13a357e1c938f038ff3d7272c9a -- README.md
-          test -z "$(git diff --name-only --diff-filter=U)"
-          git apply --index --whitespace=nowarn /tmp/tequila-xsemu.patch
-          git rm .xsemu-source.patch.gz
-          git commit -m 'Preserve Tequila 0.8.2 and add its XSEmu launcher runner'
-          python xsemu/verify-preservation.py
-          git push origin HEAD:main
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   windows:
-    needs: prepare
     runs-on: windows-2025
     timeout-minutes: 180
     steps:
@@ -58,7 +16,6 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify original source and dependency resolutions
