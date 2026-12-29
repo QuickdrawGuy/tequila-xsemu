@@ -1,0 +1,125 @@
+name: Tequila XSEmu Windows validation
+
+on:
+  push:
+    branches: [main]
+    paths: ['.xsemu-source.patch.gz', '.github/workflows/xsemu.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.repository == 'QuickdrawGuy/tequila-xsemu' && github.actor == 'QuickdrawGuy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.import.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Import the pinned upstream source and reviewed XSEmu adapter
+        id: import
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python - <<'PYCODE'
+          import pathlib,gzip,hashlib
+          data=pathlib.Path('.xsemu-source.patch.gz').read_bytes()
+          assert hashlib.sha256(data).hexdigest() == '380825968d214c328ad4be366801f4720bc53b382f0be1186d7ada054704603f'
+          pathlib.Path('/tmp/tequila-xsemu.patch').write_bytes(gzip.decompress(data))
+          PYCODE
+          git fetch https://github.com/recompdev/tequila.git dc9231d5cbbde13a357e1c938f038ff3d7272c9a
+          if ! git merge --allow-unrelated-histories --no-commit --no-ff FETCH_HEAD; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            test "$conflicts" = 'README.md'
+          fi
+          git checkout dc9231d5cbbde13a357e1c938f038ff3d7272c9a -- README.md
+          test -z "$(git diff --name-only --diff-filter=U)"
+          git apply --index --whitespace=nowarn /tmp/tequila-xsemu.patch
+          git rm .xsemu-source.patch.gz
+          git commit -m 'Preserve Tequila 0.8.2 and add its XSEmu launcher runner'
+          python xsemu/verify-preservation.py
+          git push origin HEAD:main
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - name: Preserve upstream source line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify original source and dependency resolutions
+        shell: pwsh
+        run: |
+          git fetch --depth=1 https://github.com/recompdev/tequila.git dc9231d5cbbde13a357e1c938f038ff3d7272c9a
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream source fetch failed.' }
+          python xsemu/verify-preservation.py
+          if ($LASTEXITCODE -ne 0) { throw 'Original source preservation failed.' }
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Rust toolchain setup failed.' }
+      - name: Parse compatibility scripts with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          foreach ($file in 'xsemu/build-native.ps1', 'xsemu/smoke-windows.ps1') {
+            $tokens = $null
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ($errors | Out-String) }
+          }
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build using XSEmu's exact locked release command
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target -p victory --bin victory
+          if ($LASTEXITCODE -ne 0) { throw 'XSEmu runner build failed.' }
+      - name: Retain the source-built runner for diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: tequila-xsemu-build-diagnostics
+          path: target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error
+      - name: Test settings, native package recovery and process lifetime
+        shell: pwsh
+        run: |
+          cargo test --locked --release --target x86_64-pc-windows-msvc --target-dir target -p victory --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Runner compatibility tests failed.' }
+          cargo test --locked -p larp-formats -p victory-formats --target-dir target/formats
+          if ($LASTEXITCODE -ne 0) { throw 'Original format or compatibility tests failed.' }
+      - name: Test the original launcher frontend
+        shell: pwsh
+        run: |
+          $tests = @(Get-ChildItem launcher/tests -Filter '*.test.mjs' | ForEach-Object FullName)
+          & target/tequila-build/build-tools/node-v22.24.0-win-x64/node.exe --test @tests
+          if ($LASTEXITCODE -ne 0) { throw 'Original frontend tests failed.' }
+      - name: Verify the native package and open the original desktop UI
+        shell: pwsh
+        run: ./xsemu/smoke-windows.ps1 -Runner ./target/x86_64-pc-windows-msvc/release/victory.exe
+      - name: Recheck preservation and record the tested binary hash
+        shell: pwsh
+        run: |
+          python xsemu/verify-preservation.py
+          if ($LASTEXITCODE -ne 0) { throw 'Source preservation failed after validation.' }
+          if (git status --porcelain=v1 --untracked-files=all) { throw 'Build modified the source checkout.' }
+          $hash = (Get-FileHash target/x86_64-pc-windows-msvc/release/victory.exe -Algorithm SHA256).Hash
+          Write-Host "Tested runner SHA256: $hash"
+          "$hash  victory.exe" | Set-Content "$env:RUNNER_TEMP/tequila-xsemu-SHA256SUMS.txt" -Encoding ascii
+      - name: Publish the validated runner and its checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: tequila-xsemu-0.8.2-Windows-x64
+          path: |
+            target/x86_64-pc-windows-msvc/release/victory.exe
+            ${{ runner.temp }}/tequila-xsemu-SHA256SUMS.txt
+          if-no-files-found: error
